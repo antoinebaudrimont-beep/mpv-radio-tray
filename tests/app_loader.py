@@ -5,7 +5,6 @@ import pathlib
 import types
 from unittest import mock
 
-
 SCRIPT = pathlib.Path(__file__).parents[1] / "mpv-radio-tray"
 
 
@@ -14,8 +13,9 @@ def load_app(name):
     gi.require_version = mock.Mock()
     repository = types.ModuleType("gi.repository")
     repository.GLib = types.SimpleNamespace(
+        Error=OSError,
         idle_add=mock.Mock(), unix_signal_add=mock.Mock(),
-        timeout_add_seconds=mock.Mock(), PRIORITY_DEFAULT=0,
+        timeout_add=mock.Mock(), timeout_add_seconds=mock.Mock(), PRIORITY_DEFAULT=0,
     )
     repository.Gtk = types.SimpleNamespace(main=mock.Mock(), main_quit=mock.Mock())
     loader = importlib.machinery.SourceFileLoader(name, str(SCRIPT))

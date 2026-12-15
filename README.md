@@ -40,8 +40,9 @@ the tray menu; relaunch to ensure an edited list is loaded. macOS provides
 station file if present, otherwise bundled defaults, without overwriting an
 existing macOS file or changing Linux configuration.
 
-The parsers share the format, with different validation: Linux skips lines
-without a separator; macOS requires a name and an HTTP/HTTPS URL with a host.
+Linux skips malformed lines, including invalid UTF-8, and shows the first
+five affected line numbers in the menu. Valid entries remain available.
+Each station needs a name and an HTTP/HTTPS URL with a host on both platforms.
 An invalid macOS edit shows a line-number error and retains the previous valid
 menu. Reloading does not change a stream already playing; reselect it to use an
 edited URL. A valid URL does not guarantee that the stream is playable.
@@ -108,39 +109,47 @@ requires `~/.local/bin` in the desktop session's `PATH`.
 
 ### Output and remembered Bluetooth routing
 
-**Output** offers **System default**, **Computer** (a non-Bluetooth sink), and
-devices listed by `bluetoothctl devices`. Pair/trust the speaker normally first;
-the app does not pair devices or change Bluetooth profiles.
+**System default** follows the audio server's normal selection. **Computer**
+requires a recognizable local ALSA device, such as built-in audio, USB or HDMI.
+It prefers the current default if local, then the first eligible device. With
+no identifiable local device it stays silent. Custom names may require ALSA
+metadata from a JSON-capable `pactl`. **Output** also lists devices returned by
+`bluetoothctl devices`. Pair and trust speakers outside the app.
 
 The requested output is saved in `~/.config/mpv-radio-tray/output.json`. The menu
 dot represents that preference; a separate status line reports whether it is
 preparing, routed or unavailable. On the first run after upgrading from a version
 without persistence, select the speaker once to establish the saved preference.
+If saving fails, the status shows **Output changed for this session only** until
+a successful save. Choose the output again to retry saving.
 
-For every station start, station switch, output selection and watchdog restart:
+The app repeats these steps on every Bluetooth station start, station switch
+and watchdog restart.
 
 1. Check the remembered Bluetooth address and request connection if needed.
 2. Wait for its current audio sink, even if the speaker was already connected.
 3. Resolve the current sink name/index instead of trusting a previous session's ID.
-4. Start mpv explicitly on `pulse/<sink>`, muted; verify that mpv's own stream uses
+4. Start mpv explicitly on `pulse/<sink>`, muted, and verify that mpv's own stream uses
    that sink before unmuting and reporting **Bluetooth audio routed**.
 
 Bluetooth connection, device enumeration and sink discovery run in background
 workers. Stop, Quit, station changes and output changes invalidate stale work.
-The connection command has a 12-second timeout, sink discovery another 12 seconds,
-and muted stream verification 20 seconds, plus bounded probes/cleanup.
+The connection command and sink discovery each have a 12-second timeout.
+Both **Computer** and Bluetooth start muted with up to 40 seconds for the
+player's stream to appear, plus bounded control probes and cleanup.
 
-If the speaker or route cannot be verified, playback stays stopped, the preference
-remains selected, and the status offers a retry. There is **no intentional fallback
-to laptop speakers** for an explicit Bluetooth choice. Click the station again,
-reselect the output, or choose another output to retry. Slow streams, missing
-tools or an unusable audio profile can also produce this unavailable state.
+The app checks the selected sink and mpv's process ID independently of mpv's
+control socket. It listens for audio-server changes with `pactl subscribe` and
+also checks every five seconds. A failed query triggers a mute and a short
+recheck (four seconds). If mute cannot be confirmed the app stops its player
+before trying a fresh muted start. A wrong or missing output, or persistent
+uncertainty after the recheck, stops playback and keeps your choice. Click
+the station again, reselect the output, or choose another output to retry.
 
-Only this app's mpv process is routed; the system default and other applications'
-streams are not changed. The watchdog stops playback if its Bluetooth route is
-lost. An audio server can independently move an already-playing stream before
-that periodic check, so brief audio elsewhere after disconnection remains
-possible. Startup verification is not a system-wide routing lock.
+The app routes only its own mpv process and leaves system defaults alone.
+It never deliberately falls back to laptop speakers for a Bluetooth choice.
+The audio server can move an active stream before the app detects the change,
+so a brief sound on another device is still possible.
 
 Linux has no dedicated AirPlay discovery, picker or receiver support in this app.
 
@@ -148,13 +157,27 @@ Linux has no dedicated AirPlay discovery, picker or receiver support in this app
 
 mpv uses a 16 MiB forward cache, 1 MiB back cache and 10-second readahead preference
 without changing the user's global mpv configuration. A five-second background
-IPC watchdog detects process exit, stream end, missing IPC, continuous buffering
-for 25 seconds, or playback that progressed and then stalled for 30 seconds.
-Startup grace and a 30-second restart cooldown prevent premature/rapid retries.
-Every Bluetooth restart repeats connection and current-sink resolution.
+watchdog detects exit, stream end, missing IPC and 25 seconds of buffering.
+It allows 40 seconds from launch for progress, including the 12-second startup
+grace period. A late first sample can get one more check. It looks for movement
+in playback time or audio timestamps, tolerates a manual pause, and retries
+after 30 seconds without progress once playing.
 
-**Stop** cancels playback/preparation. **Quit**, logout signals and normal GTK
-shutdown terminate/reap the mpv process group. A Linux parent-death signal also
+Transient stream failures trigger a first immediate restart. The minimum
+interval between further attempts grows from 30 to 60, 120, 240 and finally
+300 seconds. A minute of steady progress or a manual station or output choice
+resets the delay. Every restart resolves the output again. Correct a missing
+mpv installation or startup configuration error and select the station again.
+
+State changes, exit codes and retry delays are logged to
+`${XDG_STATE_HOME:-$HOME/.local/state}/mpv-radio-tray/player.log` when writable.
+The log keeps one backup, up to 64 KiB per file, and omits station URLs and
+device addresses.
+
+**Stop** cancels playback, preparation and retries. The tray stays responsive
+while the old player exits. Only the latest pending choice starts after cleanup.
+**Quit**, logout signals and normal GTK shutdown terminate the mpv process
+group and reap the player. A Linux parent-death signal also
 terminates the owned playback process if the tray process dies unexpectedly.
 
 ## macOS
@@ -270,9 +293,8 @@ python3 -m py_compile mpv-radio-tray
 ```
 
 The tests simulate GTK, Bluetooth, audio-server responses and mpv. Linux-only
-parent-death tests run on Linux and are skipped on macOS. The remembered-Bluetooth
-acceptance test has also passed on the user's real Linux laptop; automated tests
-do not replace checks on other speakers/audio-server configurations.
+parent-death tests run on Linux and are skipped on macOS. Real devices still
+need the Linux checks below.
 
 For macOS, use the maintained scripts with Swift warnings treated as errors:
 
@@ -302,6 +324,12 @@ On Linux, verify these after changing audio/routing code:
 3. Power it on and retry; check station switching, manual re-selection and
    watchdog restart retain routing. Stop/Quit must cancel pending work.
 4. Test Computer/System default and confirm other applications remain unchanged.
+5. At a safe volume, disconnect an active speaker. Confirm the app stops and
+   keeps the selection. Reconnect it and select the station again.
+6. Interrupt the network during playback. Check the retry log and try Stop
+   during a retry delay. Reconnect and verify that Stop remains in effect.
+7. Switch stations quickly, then Quit. Verify only the last choice plays and no
+   radio-owned mpv or `pactl subscribe` remains after Quit.
 
 Generated bundles, compiler caches and Python bytecode are ignored; tests/builds
 write temporary or ignored output. No third-party packages are downloaded by the

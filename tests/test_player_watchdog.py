@@ -8,7 +8,6 @@ import time
 import unittest
 from unittest import mock
 
-
 from app_loader import SCRIPT, load_app
 
 APP = load_app("mpv_radio_tray_watchdog")
@@ -33,6 +32,7 @@ class PlayerLaunchTest(unittest.TestCase):
         process = FakePlayer()
 
         with (
+            mock.patch.object(APP.shutil, "which", return_value="/usr/bin/mpv"),
             mock.patch.object(APP, "remove_ipc_socket"),
             mock.patch.object(APP, "new_ipc_path", return_value="/tmp/radio.sock"),
             mock.patch.object(APP.subprocess, "Popen", return_value=process) as popen,
@@ -49,6 +49,7 @@ class PlayerLaunchTest(unittest.TestCase):
         self.assertIn("--demuxer-max-bytes=16M", command)
         self.assertIn("--demuxer-max-back-bytes=1M", command)
         self.assertIn("--demuxer-readahead-secs=10", command)
+        self.assertEqual(command[-2:], ["--", "https://example.test/radio"])
         self.assertTrue(popen.call_args.kwargs["start_new_session"])
 
 
@@ -65,6 +66,7 @@ class ParentDeathSignalTest(unittest.TestCase):
                 "-c",
                 "raise SystemExit(42)",
             ],
+            check=False,
             timeout=5,
         )
 
@@ -125,17 +127,23 @@ class ParentDeathSignalTest(unittest.TestCase):
 class ShutdownTest(unittest.TestCase):
     def tearDown(self):
         APP.player = None
+        APP.quitting = False
 
     def test_stop_player_terminates_and_reaps_process_group_leader(self):
         process = mock.Mock(pid=1234)
-        process.poll.return_value = None
+        process.poll.side_effect = [None, -signal.SIGTERM]
         APP.player = process
 
-        with mock.patch.object(APP.os, "killpg") as killpg:
+        with (
+            mock.patch.object(APP.os, "killpg") as killpg,
+            mock.patch.object(APP, "remove_ipc_socket"),
+        ):
             APP.stop_player()
 
         killpg.assert_called_once_with(process.pid, signal.SIGTERM)
-        process.wait.assert_called_once_with(timeout=2)
+        process.wait.assert_not_called()
+        self.assertEqual(process.poll.call_count, 2)
+        self.assertIsNone(APP.stopping_player)
         self.assertIsNone(APP.player)
 
     def test_quit_stops_player_before_leaving_gtk_loop(self):
@@ -176,13 +184,18 @@ class ShutdownTest(unittest.TestCase):
 
 class WatchdogTest(unittest.TestCase):
     def setUp(self):
+        guard = mock.patch.object(APP, "signal_player", side_effect=AssertionError("unexpected signal"))
+        guard.start()
+        self.addCleanup(guard.stop)
         self.player = FakePlayer()
         self.socket_path = "/tmp/radio.sock"
         APP.player = self.player
         APP.current_station = ("Station", "https://example.test/radio")
         APP.ipc_path = self.socket_path
         APP.started_at = 0
-        APP.last_restart_at = None
+        APP.reset_backoff()
+        APP.output_phase = "ready"
+        APP.last_audio_pts = APP.healthy_since = None
         APP.last_ipc_ok_at = 0
         APP.last_time_pos = None
         APP.last_time_pos_changed_at = 0
@@ -217,7 +230,6 @@ class WatchdogTest(unittest.TestCase):
             self.player,
             self.socket_path,
             True,
-            None,
         )
         self.assertTrue(APP.watchdog_check_in_progress)
 
@@ -240,7 +252,10 @@ class WatchdogTest(unittest.TestCase):
         self.assertIs(callback, APP.apply_watchdog_status)
         self.assertIsNone(status)
 
-        callback(monitored_player, monitored_ipc_path, status)
+        with mock.patch.object(APP, "restart_current_station") as restart, \
+                mock.patch.object(APP.time, "monotonic", return_value=30):
+            callback(monitored_player, monitored_ipc_path, status)
+        restart.assert_called_once_with("mpv IPC unavailable")
         self.assertFalse(APP.watchdog_check_in_progress)
 
     def test_idle_callback_error_clears_in_progress_state(self):
@@ -259,6 +274,7 @@ class WatchdogTest(unittest.TestCase):
         self.assertFalse(APP.watchdog_check_in_progress)
 
     def test_continuous_buffering_restarts_only_after_threshold(self):
+        APP.started_at = APP.last_time_pos_changed_at = 95
         with (
             mock.patch.object(
                 APP.time,
@@ -325,11 +341,12 @@ class WatchdogTest(unittest.TestCase):
             mock.patch.object(APP, "start_player") as start_player,
         ):
             APP.restart_current_station("first check")
-            stop_player.assert_not_called()
+            start_player.assert_not_called()
+            self.assertEqual(APP.output_phase, "retrying")
 
             APP.restart_current_station("after cooldown")
 
-        stop_player.assert_called_once_with()
+        self.assertEqual(stop_player.call_count, 2)
         start_player.assert_called_once_with(*APP.current_station)
 
     def test_stale_status_from_previous_player_is_ignored(self):
@@ -351,6 +368,7 @@ class WatchdogTest(unittest.TestCase):
         self.assertEqual(APP.buffering_since, 10)
 
     def test_unexpected_player_exit_restarts_without_ipc_check(self):
+        APP.time_pos_has_moved = True
         self.player.returncode = 1
 
         with (
@@ -362,7 +380,7 @@ class WatchdogTest(unittest.TestCase):
         restart.assert_called_once_with("mpv exited")
         run_in_background.assert_not_called()
 
-    def test_reads_only_buffering_time_and_eof_properties(self):
+    def test_reads_both_clocks_pause_buffering_and_eof_properties(self):
         with (
             mock.patch.object(
                 APP,
@@ -372,7 +390,7 @@ class WatchdogTest(unittest.TestCase):
             mock.patch.object(
                 APP,
                 "mpv_property",
-                side_effect=[12.5, False],
+                side_effect=[12.5, 11.5, False, False],
             ) as mpv_property,
         ):
             status = APP.read_watchdog_status(self.socket_path, True)
@@ -384,8 +402,10 @@ class WatchdogTest(unittest.TestCase):
         self.assertEqual(
             mpv_property.call_args_list,
             [
-                mock.call("time-pos", self.socket_path),
-                mock.call("eof-reached", self.socket_path),
+                mock.call("time-pos", self.socket_path, set()),
+                mock.call("audio-pts", self.socket_path, set()),
+                mock.call("pause", self.socket_path, set()),
+                mock.call("eof-reached", self.socket_path, set()),
             ],
         )
         self.assertEqual(
@@ -394,6 +414,8 @@ class WatchdogTest(unittest.TestCase):
                 "ipc_ok": True,
                 "paused_for_cache": True,
                 "time_pos": 12.5,
+                "audio_pts": 11.5,
+                "paused": False,
                 "eof_reached": False,
             },
         )
