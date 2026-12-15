@@ -1,5 +1,7 @@
 # mpv Radio Tray
 
+Release v0.3.0. See [CHANGELOG.md](CHANGELOG.md).
+
 A lightweight tray/menu-bar internet radio player for Linux and macOS.
 
 The two implementations share a purpose and a station-list format, with native
