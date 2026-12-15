@@ -2,9 +2,12 @@
 
 import ctypes
 import json
+import logging
 import os
 import pathlib
 import re
+import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -12,7 +15,8 @@ import sys
 import tempfile
 import threading
 import time
-
+from logging.handlers import RotatingFileHandler
+from urllib.parse import urlsplit
 
 MPV_CHILD_MODE = "--mpv-child-with-parent-death-signal"
 PR_SET_PDEATHSIG = 1
@@ -46,8 +50,12 @@ def run_mpv_child_launcher(arguments):
 
     expected_parent_pid = int(arguments[0])
     command = arguments[1:]
-    set_parent_death_signal(expected_parent_pid)
-    os.execvp(command[0], command)
+    try:
+        set_parent_death_signal(expected_parent_pid)
+        os.execvp(command[0], command)
+    except (OSError, ValueError):
+        # A failed helper/exec is not a failed radio stream.
+        raise SystemExit(126)
 
 
 if len(sys.argv) > 1 and sys.argv[1] == MPV_CHILD_MODE:
@@ -58,22 +66,29 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk
 
-
 CONFIG_DIR = pathlib.Path.home() / ".config" / "mpv-radio-tray"
 STATIONS_FILE = CONFIG_DIR / "stations.txt"
 OUTPUT_FILE = CONFIG_DIR / "output.json"
 
 CHECK_INTERVAL_SECONDS = 5
 STARTUP_GRACE_SECONDS = 12
+FIRST_PROGRESS_SECONDS = 40
 BUFFERING_RESTART_SECONDS = 25
 IPC_MISSING_RESTART_SECONDS = 25
 STALLED_PLAYBACK_RESTART_SECONDS = 30
 RESTART_COOLDOWN_SECONDS = 30
+MAX_RETRY_SECONDS = 300
+HEALTHY_PLAYBACK_SECONDS = 60
 BLUETOOTH_CONNECT_TIMEOUT_SECONDS = 12
 BLUETOOTH_SINK_TIMEOUT_SECONDS = 12
-OUTPUT_START_TIMEOUT_SECONDS = 20
+ROUTE_RECHECK_SECONDS = 4
+STOP_GRACE_SECONDS = 2
 
 player = None
+stopping_player = None
+stopping_socket = None
+pending_start = None
+quitting = False
 current_station = None
 selected_audio_device = None
 # Requested preference is durable; the resolved mpv device is session-local.
@@ -84,19 +99,48 @@ output_cancel = threading.Event()
 output_phase = "idle"
 output_status = "System default"
 output_status_item = None
+output_unsaved = False
 started_at = 0.0
 last_restart_at = None
+recovering_playback = False
+restart_delay = RESTART_COOLDOWN_SECONDS
+healthy_since = None
 last_ipc_ok_at = 0.0
 last_time_pos = None
+last_audio_pts = None
 last_time_pos_changed_at = 0.0
 time_pos_has_moved = False
 buffering_since = None
 ipc_path = None
 watchdog_check_in_progress = False
+route_watch = None
+route_check_running = False
+route_check_pending = False
+pending_watchdog_result = None
 station_menu_items = []
 updating_station_menu = False
 output_menu_items = []
 updating_output_menu = False
+log = logging.getLogger(__name__)
+log.propagate = False
+
+
+def configure_diagnostics():
+    state = os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state"
+    directory = pathlib.Path(state) / "mpv-radio-tray"
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        handler = RotatingFileHandler(directory / "player.log", maxBytes=65536,
+                                      backupCount=1, encoding="utf-8")
+    except OSError:
+        return  # Logging is optional, including on read-only home directories.
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    log.setLevel(logging.INFO)
+    log.addHandler(handler)
+
+
+def diagnostic(message, *args):
+    log.info(message, *args)
 
 
 def runtime_dir():
@@ -106,25 +150,50 @@ def runtime_dir():
     return pathlib.Path(tempfile.gettempdir())
 
 
-def load_stations():
+def load_stations(warnings=None):
     stations = []
-    if not STATIONS_FILE.exists():
+    try:
+        lines = STATIONS_FILE.read_bytes().splitlines()
+    except FileNotFoundError:
+        return stations
+    except OSError:
+        diagnostic("Could not read stations.txt")
+        if warnings is not None:
+            warnings.append("Could not read stations.txt")
         return stations
 
-    for line in STATIONS_FILE.read_text().splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "|" not in line:
+    invalid = []
+    for number, raw in enumerate(lines, 1):
+        try:
+            line = raw.decode("utf-8-sig" if number == 1 else "utf-8").strip()
+            if not line or line.startswith("#"):
+                continue
+            name, _, url = line.partition("|")
+            name, url = name.strip(), url.strip()
+            parsed = urlsplit(url)
+            if (not name or not name.isprintable() or not url.isprintable()
+                    or re.search(r"[\s\\]", url) or parsed.scheme not in ("http", "https")
+                    or not parsed.hostname or parsed.port == 0):
+                raise ValueError("Invalid station")
+        except ValueError:  # Includes decoding errors and invalid hosts or ports.
+            invalid.append(str(number))
             continue
-        name, url = line.split("|", 1)
-        stations.append((name.strip(), url.strip()))
+        stations.append((name, url))
 
+    if invalid:
+        numbers = ", ".join(invalid[:5]) + ("…" if len(invalid) > 5 else "")
+        message = f"Skipped invalid lines in stations.txt — {numbers}"
+        diagnostic("%s", message)
+        if warnings is not None:
+            warnings.append(message)
     return stations
 
 
-def remove_ipc_socket():
-    if ipc_path:
+def remove_ipc_socket(path=None):
+    path = ipc_path if path is None else path
+    if path:
         try:
-            pathlib.Path(ipc_path).unlink()
+            pathlib.Path(path).unlink()
         except FileNotFoundError:
             pass
         except OSError:
@@ -135,31 +204,79 @@ def new_ipc_path():
     return str(runtime_dir() / f"mpv-radio-tray-{os.getpid()}-{output_generation}.sock")
 
 
-def stop_player():
-    global player
+def after_player_stopped(callback):
+    """Keep only the latest requested launch, always on the GTK thread."""
+    global pending_start
+
+    if quitting:
+        return
+    if stopping_player is None:
+        callback()
+    else:
+        pending_start = callback
+
+
+def signal_player(process, sig):
+    try:
+        os.killpg(process.pid, sig)
+    except ProcessLookupError:
+        pass  # The child exited between poll and killpg.
+    except OSError:
+        diagnostic("Could not signal mpv process group with %s", sig.name)
+        try:
+            process.send_signal(sig)
+        except OSError:
+            diagnostic("Could not signal mpv with %s", sig.name)
+
+
+def stop_player(force=False):
+    global player, ipc_path, stopping_player, stopping_socket, pending_start
     global output_generation, output_phase, selected_audio_device
 
     output_cancel.set()
+    cancel_route_watch()
     output_generation += 1
     output_phase = "idle"
     selected_audio_device = None
+    pending_start = None
 
-    if player and player.poll() is None:
-        try:
-            os.killpg(player.pid, signal.SIGTERM)
-            player.wait(timeout=2)
-        except Exception:
-            try:
-                os.killpg(player.pid, signal.SIGKILL)
-            except Exception:
-                pass
-            try:
-                player.wait(timeout=2)
-            except Exception:
-                pass
+    if stopping_player is not None:
+        return
+    process, path = player, ipc_path
+    player = ipc_path = None
+    if process is not None and process.poll() is None:
+        # A failed mute on an unsafe route must not get a grace period.
+        signal_player(process, signal.SIGKILL if force else signal.SIGTERM)
+    if process is None or process.poll() is not None:
+        remove_ipc_socket(path)
+        return
 
-    player = None
-    remove_ipc_socket()
+    stopping_player, stopping_socket = process, path
+    deadline = None if force else time.monotonic() + STOP_GRACE_SECONDS
+
+    def reap_player():
+        nonlocal deadline
+        global stopping_player, stopping_socket, pending_start
+
+        if stopping_player is not process:
+            return False
+        if process.poll() is None:
+            if deadline is not None and time.monotonic() >= deadline:
+                diagnostic("mpv did not stop in time, terminating process group")
+                signal_player(process, signal.SIGKILL)
+                deadline = None
+            return True
+
+        remove_ipc_socket(path)
+        stopping_player = stopping_socket = None
+        callback, pending_start = pending_start, None
+        if quitting:
+            Gtk.main_quit()
+        elif callback is not None:
+            callback()
+        return False
+
+    GLib.timeout_add(50, reap_player)
 
 
 def stop_current_station():
@@ -180,26 +297,31 @@ def start_player(name, url):
         launch_player(name, url)
 
 
-def launch_player(name, url, muted=False):
-    global buffering_since
-    global ipc_path
-    global last_ipc_ok_at
-    global last_time_pos
-    global last_time_pos_changed_at
-    global player
-    global started_at
-    global time_pos_has_moved
+def launch_player(name, url):
+    global ipc_path, player, last_audio_pts, healthy_since, watchdog_check_in_progress
+    global last_ipc_ok_at, last_time_pos, last_time_pos_changed_at
+    global started_at, time_pos_has_moved, buffering_since
 
-    remove_ipc_socket()
-    ipc_path = new_ipc_path()
-    now = time.monotonic()
-    started_at = now
-    last_ipc_ok_at = now
-    last_time_pos = None
-    last_time_pos_changed_at = now
-    time_pos_has_moved = False
-    buffering_since = None
+    try:
+        if not shutil.which("mpv"):
+            raise FileNotFoundError
+        ipc_path = new_ipc_path()
+        player = spawn_player(url)
+    except (OSError, ValueError):
+        stop_player()
+        set_output_status("Could not start mpv — check installation and retry", "unavailable")
+        return
 
+    started_at = last_ipc_ok_at = last_time_pos_changed_at = time.monotonic()
+    last_time_pos = last_audio_pts = healthy_since = buffering_since = None
+    time_pos_has_moved = watchdog_check_in_progress = False
+    if selected_audio_device:
+        begin_verification()
+    else:
+        set_output_status("System default", "ready")
+
+
+def spawn_player(url):
     command = [
         "mpv",
         "--no-video",
@@ -214,9 +336,8 @@ def launch_player(name, url, muted=False):
     ]
     if selected_audio_device:
         command.append(f"--audio-device={selected_audio_device}")
-    if muted:
         command.extend(["--mute=yes", "--audio-fallback-to-null=no"])
-    command.append(url)
+    command.extend(["--", url])
 
     child_command = [
         sys.executable,
@@ -225,7 +346,7 @@ def launch_player(name, url, muted=False):
         str(os.getpid()),
         *command,
     ]
-    player = subprocess.Popen(
+    return subprocess.Popen(
         child_command,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -236,12 +357,14 @@ def launch_player(name, url, muted=False):
 
 def play_station(name, url):
     global current_station
-    global last_restart_at
-
+    if quitting:
+        return
     current_station = (name, url)
-    last_restart_at = None
+    reset_backoff()
     stop_player()
-    start_player(name, url)
+    if stopping_player is not None:
+        set_output_status("Switching station…")
+    after_player_stopped(lambda: start_player(name, url))
     update_station_menu_state()
 
 
@@ -269,24 +392,53 @@ def activate_station_menu_item(item, name, url):
         play_station(name, url)
     elif current_station == (name, url):
         set_station_item_active(item, True)
-        if output_phase == "unavailable":
+        if output_phase in ("unavailable", "retrying"):
             play_station(name, url)
 
 
-def restart_current_station(reason):
-    global last_restart_at
+def reset_backoff():
+    global last_restart_at, restart_delay, recovering_playback
+    last_restart_at = None
+    restart_delay = RESTART_COOLDOWN_SECONDS
+    recovering_playback = False
 
-    if not current_station:
+
+def restart_current_station(reason, force=False):
+    global last_restart_at, restart_delay
+    if not current_station or quitting or stopping_player is not None:
         return
 
     now = time.monotonic()
-    if last_restart_at is not None and now - last_restart_at < RESTART_COOLDOWN_SECONDS:
+    if last_restart_at is not None and now < last_restart_at + restart_delay:
+        if output_phase != "retrying":
+            remaining = last_restart_at + restart_delay - now
+            diagnostic("%s, retry in %.1f seconds", reason, remaining)
+            stop_player(force=force)
+            set_output_status("Stream interrupted — waiting to retry", "retrying")
         return
 
+    diagnostic("%s, restarting station", reason)
+    if last_restart_at is not None:
+        restart_delay = min(MAX_RETRY_SECONDS, 2 * restart_delay)
     last_restart_at = now
     name, url = current_station
-    stop_player()
-    start_player(name, url)
+    stop_player(force=force)
+    set_output_status("Restarting station…")
+    after_player_stopped(lambda: start_player(name, url))
+
+
+def handle_player_exit(code):
+    global recovering_playback
+    diagnostic("Player exited with code %s", code)
+    # A previously working session gets one retry for an ambiguous early
+    # initialization exit. A known helper failure is always terminal.
+    established = time_pos_has_moved or (selected_audio_device and output_phase == "ready")
+    if code in (126, 127) or (code == 1 and not established and not recovering_playback):
+        stop_player()
+        set_output_status("mpv failed to start — check installation or configuration", "unavailable")
+    else:
+        recovering_playback = bool(established)
+        restart_current_station("mpv exited")
 
 
 def mpv_command(command, socket_path=None):
@@ -304,6 +456,7 @@ def mpv_command(command, socket_path=None):
             sock.sendall(payload + b"\n")
 
             buffer = b""
+            events = set()
             deadline = time.monotonic() + 1.0
             while True:
                 remaining = deadline - time.monotonic()
@@ -314,19 +467,32 @@ def mpv_command(command, socket_path=None):
                 if not chunk:
                     return None
                 buffer += chunk
+                if len(buffer) > 1024 * 1024:
+                    return None
                 while b"\n" in buffer:
                     line, buffer = buffer.split(b"\n", 1)
                     if not line:
                         continue
                     response = json.loads(line.decode("utf-8"))
+                    if not isinstance(response, dict):
+                        continue
                     if response.get("request_id") == request_id:
+                        if events:
+                            response["playback_events"] = events
                         return response
-    except Exception:
+                    if response.get("event") == "playback-restart":
+                        events.add("started")
+                    elif (response.get("event") == "end-file"
+                          and response.get("reason") in ("error", "eof")):
+                        events.add("ended")
+    except (OSError, ValueError):
         return None
 
 
-def mpv_property(name, socket_path=None):
+def mpv_property(name, socket_path=None, events=None):
     response = mpv_command(["get_property", name], socket_path)
+    if events is not None and response:
+        events.update(response.get("playback_events", ()))
     if not response or response.get("error") != "success":
         return None
     return response.get("data")
@@ -343,7 +509,7 @@ def run_command(command, timeout=3):
             timeout=timeout,
             env={**os.environ, "LC_ALL": "C"},
         )
-    except Exception:
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
     if completed.returncode != 0:
@@ -358,28 +524,43 @@ def pactl_sinks(timeout=3):
     if output:
         try:
             sinks = json.loads(output)
-            if isinstance(sinks, list):
-                return [sink for sink in sinks if isinstance(sink, dict) and sink.get("name")]
+            if isinstance(sinks, list) and all(
+                    isinstance(s, dict) and isinstance(s.get("name"), str) and s["name"]
+                    for s in sinks):
+                return sinks
         except (ValueError, TypeError):
             pass
 
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return []
+        return None
     output = run_command(["pactl", "list", "short", "sinks"], timeout=remaining)
-    if not output:
-        return []
+    if output is None:
+        return None
 
     sinks = []
     for line in output.splitlines():
         parts = line.split("\t")
         if len(parts) >= 2:
-            sinks.append({"index": parts[0], "name": parts[1], "description": parts[1]})
+            sinks.append({"index": parts[0], "name": parts[1],
+                          "driver": parts[2] if len(parts) > 2 else ""})
+        elif line.strip():
+            return None
     return sinks
 
 
-def is_bluetooth_sink(sink_name):
-    return sink_name.startswith("bluez_") or ".bluez" in sink_name
+def is_local_sink(sink):
+    name = sink["name"].lower()
+    props = sink.get("properties") or {}
+    api = props.get("device.api")
+    if (name.startswith(("bluez", "raop", "tunnel", "auto_null", "rtp"))
+            or name.endswith(".monitor") or api not in (None, "alsa")
+            or props.get("api.bluez5.address") or bluetooth_address(props.get("device.string"))
+            or props.get("device.class") in ("filter", "abstract")
+            or str(props.get("node.virtual")).lower() in ("true", "1", "yes")
+            or re.search("null|raop|bluez|tunnel|remap|combine", sink.get("driver") or "", re.IGNORECASE)):
+        return False
+    return name.startswith("alsa_output.") or api == "alsa" or "alsa.card" in props
 
 
 def default_sink_name():
@@ -391,15 +572,8 @@ def default_sink_name():
 
 def computer_sink_name():
     current = default_sink_name()
-    if current and not is_bluetooth_sink(current):
-        return current
-
-    for sink in pactl_sinks():
-        name = sink["name"]
-        if not is_bluetooth_sink(name):
-            return name
-
-    return None
+    local = [s["name"] for s in pactl_sinks() or [] if is_local_sink(s)]
+    return current if current in local else next(iter(local), None)
 
 
 def bluetooth_devices():
@@ -442,6 +616,8 @@ def load_output_preference():
 
 
 def save_output_preference():
+    global output_unsaved
+
     temporary = None
     try:
         OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -450,25 +626,20 @@ def save_output_preference():
             json.dump({"output": requested_output}, handle)
             handle.write("\n")
         temporary.replace(OUTPUT_FILE)
-    except OSError as error:
-        print(f"Could not save output preference: {error}", file=sys.stderr)
-    finally:
+        output_unsaved = False
+    except OSError:
+        output_unsaved = True
+        diagnostic("Could not save output preference")
         if temporary is not None:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                diagnostic("Could not remove temporary output file")
+    set_output_status(output_status)
 
 
 def bluetooth_sink_name(address, timeout=3):
-    address_part = address.replace(":", "_").upper()
-    matches = []
-    for sink in pactl_sinks(timeout=timeout):
-        name = sink["name"]
-        properties = sink.get("properties") or {}
-        named = any(name.upper().startswith(f"{prefix}.{address_part}.")
-                    for prefix in ("BLUEZ_OUTPUT", "BLUEZ_SINK"))
-        identified = any(bluetooth_address(properties.get(key)) == address
-                         for key in ("api.bluez5.address", "device.string"))
-        if named or identified:
-            matches.append(sink)
+    matches = [s for s in pactl_sinks(timeout=timeout) or [] if matches_bluetooth(s, address)]
     if not matches:
         return None
     for sink in matches:
@@ -476,6 +647,17 @@ def bluetooth_sink_name(address, timeout=3):
         if "a2dp" in (sink["name"] + profile).lower():
             return sink["name"]
     return matches[0]["name"]
+
+
+def matches_bluetooth(sink, address):
+    properties = sink.get("properties") or {}
+    for key in ("api.bluez5.address", "device.string"):
+        identified = bluetooth_address(properties.get(key))
+        if identified:
+            return identified == address
+    address_part = address.replace(":", "_").upper()
+    return any(sink["name"].upper().startswith(f"{prefix}.{address_part}.")
+               for prefix in ("BLUEZ_OUTPUT", "BLUEZ_SINK"))
 
 
 def bluetooth_connected(address, timeout=3):
@@ -515,9 +697,11 @@ def pactl_sink_inputs(timeout=3):
         pass
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return []
+        return None
     # Older PulseAudio pactl lacks JSON. LC_ALL=C keeps these field labels stable.
-    output = run_command(["pactl", "list", "sink-inputs"], timeout=remaining) or ""
+    output = run_command(["pactl", "list", "sink-inputs"], timeout=remaining)
+    if output is None:
+        return None
     inputs = []
     for line in output.splitlines():
         line = line.strip()
@@ -530,26 +714,48 @@ def pactl_sink_inputs(timeout=3):
     return inputs
 
 
-def mpv_stream_uses_sink(pid, sink_name, timeout=3):
+def stream_route(pid, sink_name, target, timeout=3):
+    """A failed query is different from a successful list missing the device."""
     deadline = time.monotonic() + timeout
     sinks = pactl_sinks(timeout=timeout)
-    index = next((sink.get("index") for sink in sinks if sink["name"] == sink_name), None)
+    if sinks is None:
+        return "unknown"
+    sink = next((s for s in sinks if s["name"] == sink_name), None)
+    if sink is None:
+        return "missing"
+    # A name can be reused after a graph rebuild or server restart.
+    if not (is_local_sink(sink) if target == "computer" else matches_bluetooth(sink, target)):
+        return "wrong"
+    index = sink.get("index")
     remaining = deadline - time.monotonic()
     if index is None or remaining <= 0:
-        return False
-    inputs = [entry for entry in pactl_sink_inputs(timeout=remaining)
+        return "unknown"
+    streams = pactl_sink_inputs(timeout=remaining)
+    if streams is None:
+        return "unknown"
+    inputs = [entry for entry in streams
               if str((entry.get("properties") or {}).get("application.process.id")) == str(pid)]
-    return bool(inputs) and all(str(entry.get("sink")) == str(index) for entry in inputs)
+    if not inputs:
+        return "no-stream"
+    if any(entry.get("sink") is None for entry in inputs):
+        return "unknown"
+    return "matched" if all(str(entry["sink"]) == str(index) for entry in inputs) else "wrong"
+
+
+def output_status_label():
+    return output_status + (" — Output changed for this session only" if output_unsaved else "")
 
 
 def set_output_status(message, phase=None):
     global output_status, output_phase
 
+    if message != output_status:
+        diagnostic("%s", message)
     output_status = message
     if phase is not None:
         output_phase = phase
     if output_status_item is not None:
-        output_status_item.set_label(message)
+        output_status_item.set_label(output_status_label())
 
 
 def update_output_menu_state():
@@ -567,22 +773,24 @@ def update_output_menu_state():
 
 
 def choose_output(target):
-    global requested_output, output_preference_error, last_restart_at
+    global requested_output, output_preference_error
 
-    if updating_output_menu:
+    if updating_output_menu or quitting:
         return
     requested_output = target
     output_preference_error = False
     save_output_preference()
     stop_player()
-    last_restart_at = None
+    reset_backoff()
     update_output_menu_state()
-    if target is None:
+    if stopping_player is not None:
+        set_output_status("Switching output…")
+    if current_station:
+        after_player_stopped(lambda: start_player(*current_station))
+    elif target is None:
         set_output_status("System default")
-        if current_station:
-            start_player(*current_station)
     else:
-        prepare_output(current_station)
+        after_player_stopped(lambda: prepare_output(None))
 
 
 def select_computer_output():
@@ -605,9 +813,11 @@ def prepare_output(station):
 
 
 def resolve_output(generation, target, station, cancelled):
+    if cancelled.is_set():
+        return
     try:
         sink = computer_sink_name() if target == "computer" else resolve_bluetooth_output(target, cancelled)
-    except Exception:
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
         sink = None
     if not cancelled.is_set():
         GLib.idle_add(apply_resolved_output, generation, target, station, sink)
@@ -625,51 +835,139 @@ def apply_resolved_output(generation, target, station, sink):
     if station is None:
         set_output_status("Output ready", "ready")
         return False
-    try:
-        # Gate Bluetooth audio until the server confirms this mpv process's route.
-        launch_player(*station, muted=target != "computer")
-    except OSError:
-        selected_audio_device = None
-        set_output_status("Could not start mpv — select station to retry", "unavailable")
-        return False
-    if target == "computer":
-        set_output_status("Computer output", "ready")
-    else:
-        set_output_status("Checking Bluetooth audio…", "verifying")
-        run_in_background(verify_bluetooth_playback, generation, player, ipc_path, sink, output_cancel)
+    launch_player(*station)
     return False
 
 
-def verify_bluetooth_playback(generation, process, socket_path, sink, cancelled):
-    success = False
-    deadline = time.monotonic() + OUTPUT_START_TIMEOUT_SECONDS
+def cancel_route_watch():
+    global route_watch, route_check_running, route_check_pending
+    global pending_watchdog_result, watchdog_check_in_progress
+    if route_watch is not None:
+        route_watch.set()
+        route_watch = None
+    route_check_running = route_check_pending = False
+    if pending_watchdog_result is not None:
+        pending_watchdog_result = None
+        watchdog_check_in_progress = False
+
+
+def begin_verification(rechecking=False):
+    cancel_route_watch()
+    set_output_status("Rechecking output…" if rechecking else "Checking output…", "verifying")
+    deadline = (time.monotonic() + ROUTE_RECHECK_SECONDS if rechecking
+                else started_at + FIRST_PROGRESS_SECONDS)
+    run_in_background(verify_output, output_generation, player, ipc_path,
+                      selected_audio_device[len("pulse/"):], requested_output, output_cancel, deadline)
+
+
+def set_mute(socket_path, muted):
+    response = mpv_command(["set_property", "mute", muted], socket_path)
+    return bool(response and response.get("error") == "success")
+
+
+def verify_output(generation, process, socket_path, sink, target, cancelled, deadline):
+    # Startup and uncertain-route recovery both begin silent. Never infer
+    # successful routing from a sink name or an unrelated application's stream.
+    result = "unknown"
     try:
         while not cancelled.is_set() and process.poll() is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            if mpv_stream_uses_sink(process.pid, sink, timeout=min(3, remaining)):
-                if cancelled.is_set():
-                    return
-                response = mpv_command(["set_property", "mute", False], socket_path)
-                if response and response.get("error") == "success":
-                    success = True
-                    break
-            cancelled.wait(min(0.2, max(0, deadline - time.monotonic())))
-    except Exception:
-        pass
+            result = stream_route(process.pid, sink, target, timeout=min(3, remaining))
+            if result in ("wrong", "missing") or cancelled.is_set():
+                break
+            if result == "matched":
+                if not set_mute(socket_path, False):
+                    # The command could have arrived even if the reply was lost.
+                    result = "unmute-failed"
+                break
+            cancelled.wait(min(0.5, max(0, deadline - time.monotonic())))
+        if (result == "no-stream" and not cancelled.is_set() and process.poll() is None
+                and (mpv_property("current-ao", socket_path) or mpv_property("pause", socket_path))):
+            # mpv believes it has output, but ownership cannot be proven.
+            result = "unknown"
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+        result = "unknown"
     if not cancelled.is_set():
-        GLib.idle_add(finish_bluetooth_playback, generation, process, success)
+        GLib.idle_add(finish_verification, generation, process, result)
 
 
-def finish_bluetooth_playback(generation, process, success):
+def output_lost(reason, force=False):
+    diagnostic("Output verification failed (%s)", reason)
+    stop_player(force=force)
+    set_output_status("Output unavailable — select station or output to retry", "unavailable")
+
+
+def finish_verification(generation, process, result):
+    global route_watch
     if generation != output_generation or player is not process:
         return False
-    if success and process.poll() is None:
-        set_output_status("Bluetooth audio routed", "ready")
+    if result in ("missing", "wrong"):
+        output_lost(result)
+    elif process.poll() is not None:
+        handle_player_exit(process.returncode)
+    elif result == "matched":
+        set_output_status("Computer output" if requested_output == "computer"
+                          else "Bluetooth audio routed", "ready")
+        route_watch = start_route_watch(lambda: request_route_check(generation, process))
+    elif result == "no-stream":
+        restart_current_station("no audio stream on available output")
+    elif result == "unmute-failed":
+        restart_current_station("mpv did not confirm unmute", force=True)
     else:
-        stop_player()
-        set_output_status("Bluetooth audio unavailable — select station to retry", "unavailable")
+        output_lost(result)
+    return False
+
+
+def request_route_check(generation, process):
+    global route_check_running, route_check_pending
+    if generation != output_generation or process is not player or output_phase != "ready":
+        return
+    if route_check_running:
+        route_check_pending = True
+        return
+    route_check_running = True
+    run_in_background(check_live_route, generation, process, ipc_path,
+                      selected_audio_device[len("pulse/"):], requested_output, output_cancel)
+
+
+def check_live_route(generation, process, socket_path, sink, target, cancelled):
+    # Independent of the IPC watchdog, including when mpv stops answering.
+    if cancelled.is_set():
+        return
+    try:
+        route = stream_route(process.pid, sink, target)
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+        route = "unknown"
+    if cancelled.is_set():
+        return
+    muted = route != "matched" and set_mute(socket_path, True)
+    GLib.idle_add(apply_live_route, generation, process, route, muted)
+
+
+def apply_live_route(generation, process, route, muted):
+    global route_check_running, route_check_pending, pending_watchdog_result
+    if generation != output_generation or process is not player:
+        return False
+    route_check_running = False
+    if route in ("wrong", "missing"):
+        output_lost(route, force=not muted)
+    elif process.poll() is not None:
+        handle_player_exit(process.returncode)
+    elif route != "matched":
+        if muted:
+            begin_verification(rechecking=True)
+        else:
+            # No guarantee of silence. Stop before resolving a new muted player.
+            restart_current_station("could not silence unverified output", force=True)
+    else:
+        if pending_watchdog_result is not None:
+            result, pending_watchdog_result = pending_watchdog_result, None
+            apply_watchdog_status(*result)
+        if route_check_pending:
+            route_check_pending = False
+            request_route_check(generation, process)
     return False
 
 
@@ -693,24 +991,27 @@ def read_watchdog_status(socket_path, include_playback_status):
     if paused_response and paused_response.get("error") == "success":
         status["paused_for_cache"] = paused_response.get("data")
 
+    # IPC probes are short-lived. Use events observed during a probe as
+    # corroboration only, never depend on catching an event between ticks.
+    events = set((paused_response or {}).get("playback_events", ()))
     if status["ipc_ok"] and include_playback_status:
-        status["time_pos"] = mpv_property("time-pos", socket_path)
-        status["eof_reached"] = mpv_property("eof-reached", socket_path)
+        for prop in ("time-pos", "audio-pts", "pause", "eof-reached"):
+            key = "paused" if prop == "pause" else prop.replace("-", "_")
+            status[key] = mpv_property(prop, socket_path, events)
+    if "ended" in events:
+        status["eof_reached"] = True
+    if "started" in events:
+        status["playback_started"] = True
 
     return status
 
 
-def check_watchdog_status(monitored_player, monitored_ipc_path, include_playback_status,
-                          bluetooth_sink=None):
+def check_watchdog_status(monitored_player, monitored_ipc_path, include_playback_status):
     global watchdog_check_in_progress
 
     try:
         status = read_watchdog_status(monitored_ipc_path, include_playback_status)
-        if bluetooth_sink and status["ipc_ok"] and not status["eof_reached"]:
-            status["output_available"] = mpv_stream_uses_sink(monitored_player.pid, bluetooth_sink)
-            if not status["output_available"]:
-                mpv_command(["set_property", "mute", True], monitored_ipc_path)
-    except Exception:
+    except (OSError, ValueError, TypeError, RuntimeError):
         status = None
     try:
         GLib.idle_add(
@@ -719,19 +1020,20 @@ def check_watchdog_status(monitored_player, monitored_ipc_path, include_playback
             monitored_ipc_path,
             status,
         )
-    except Exception:
-        watchdog_check_in_progress = False
+    except (RuntimeError, GLib.Error):
+        if player is monitored_player:
+            watchdog_check_in_progress = False
 
 
 def apply_watchdog_status(monitored_player, monitored_ipc_path, status):
+    global pending_watchdog_result
     global buffering_since
     global last_ipc_ok_at
     global last_time_pos
+    global last_audio_pts, healthy_since
     global last_time_pos_changed_at
     global time_pos_has_moved
     global watchdog_check_in_progress
-
-    watchdog_check_in_progress = False
 
     if (
         not current_station
@@ -740,21 +1042,22 @@ def apply_watchdog_status(monitored_player, monitored_ipc_path, status):
     ):
         return False
 
-    if status is None:
+    # A faster IPC timeout or EOF must not erase a concurrent wrong-route result.
+    if route_check_running:
+        pending_watchdog_result = (monitored_player, monitored_ipc_path, status)
+        return False
+    watchdog_check_in_progress = False
+    if output_phase == "verifying":
         return False
 
     if player.poll() is not None:
-        restart_current_station("mpv exited")
-        return False
-
-    if status.get("output_available") is False:
-        stop_player()
-        set_output_status("Bluetooth output lost — select station to retry", "unavailable")
+        handle_player_exit(player.returncode)
         return False
 
     now = time.monotonic()
 
-    if not status["ipc_ok"]:
+    if not status or not status["ipc_ok"]:
+        healthy_since = None
         if (
             now - started_at > STARTUP_GRACE_SECONDS
             and now - last_ipc_ok_at > IPC_MISSING_RESTART_SECONDS
@@ -764,34 +1067,58 @@ def apply_watchdog_status(monitored_player, monitored_ipc_path, status):
 
     last_ipc_ok_at = now
 
+    if status.get("paused"):
+        last_time_pos_changed_at = now
+        buffering_since = healthy_since = None
+        return False
+    if status["eof_reached"]:
+        restart_current_station("stream ended")
+        return False
+
     paused_for_cache = status["paused_for_cache"]
     if paused_for_cache:
+        healthy_since = None
         if buffering_since is None:
             buffering_since = now
         elif now - buffering_since >= BUFFERING_RESTART_SECONDS:
             restart_current_station("buffering too long")
             return False
+        if not time_pos_has_moved and now - last_time_pos_changed_at >= FIRST_PROGRESS_SECONDS:
+            restart_current_station("no startup progress")
+        return False
     elif paused_for_cache is False:
         buffering_since = None
 
-    time_pos = status["time_pos"]
-    if isinstance(time_pos, (int, float)):
-        if last_time_pos is None:
-            last_time_pos = time_pos
-            last_time_pos_changed_at = now
-        elif abs(time_pos - last_time_pos) > 0.25:
-            last_time_pos = time_pos
-            last_time_pos_changed_at = now
-            time_pos_has_moved = True
-        elif (
-            time_pos_has_moved
-            and now - last_time_pos_changed_at >= STALLED_PLAYBACK_RESTART_SECONDS
-        ):
-            restart_current_station("playback time stalled")
+    # Keep separate baselines. Switching between unrelated clock values
+    # must not look like playback progress.
+    moved = False
+    position, audio = status["time_pos"], status.get("audio_pts")
+    first_sample = last_time_pos is None and last_audio_pts is None
+    if type(position) in (int, float):
+        moved = last_time_pos is not None and position - last_time_pos > 0.25
+        last_time_pos = position
+    if type(audio) in (int, float):
+        moved |= last_audio_pts is not None and audio - last_audio_pts > 0.25
+        last_audio_pts = audio
+    if moved:
+        last_time_pos_changed_at = now
+        time_pos_has_moved = True
+        if healthy_since is None:
+            healthy_since = now
+        elif now - healthy_since >= HEALTHY_PLAYBACK_SECONDS:
+            reset_backoff()
+    else:
+        healthy_since = None
+        elapsed = now - last_time_pos_changed_at
+        first_clock = first_sample and (last_time_pos is not None or last_audio_pts is not None)
+        if (not time_pos_has_moved and elapsed < FIRST_PROGRESS_SECONDS + CHECK_INTERVAL_SECONDS
+                and (first_clock or status.get("playback_started"))):
+            # Give a late start one more sample to demonstrate motion.
             return False
-
-    if status["eof_reached"]:
-        restart_current_station("stream ended")
+        if not time_pos_has_moved and elapsed >= FIRST_PROGRESS_SECONDS:
+            restart_current_station("no startup progress")
+        elif time_pos_has_moved and elapsed >= STALLED_PLAYBACK_RESTART_SECONDS:
+            restart_current_station("playback time stalled")
 
     return False
 
@@ -799,16 +1126,25 @@ def apply_watchdog_status(monitored_player, monitored_ipc_path, status):
 def watchdog_tick():
     global watchdog_check_in_progress
 
-    if not current_station:
+    if not current_station or quitting or stopping_player is not None:
         return True
 
     if output_phase in ("preparing", "verifying", "unavailable"):
         return True
 
-    if not player or player.poll() is not None:
-        restart_current_station("mpv exited")
+    if output_phase == "retrying":
+        restart_current_station("retry due")
+        return True
+    if not player:
+        return True
+    if player.poll() is not None:
+        if route_check_running:
+            return True
+        handle_player_exit(player.returncode)
         return True
 
+    if selected_audio_device:
+        request_route_check(output_generation, player)
     if watchdog_check_in_progress:
         return True
 
@@ -818,17 +1154,101 @@ def watchdog_tick():
         player,
         ipc_path,
         time.monotonic() - started_at > STARTUP_GRACE_SECONDS,
-        selected_audio_device[len("pulse/"):]
-        if bluetooth_address(requested_output) and selected_audio_device else None,
     )
 
     return True
 
 
 def quit_app(*args):
+    global quitting, current_station
+
+    quitting = True
+    current_station = None
     stop_player()
-    Gtk.main_quit()
+    if stopping_player is None:
+        Gtk.main_quit()
     return False
+
+
+def start_route_watch(callback):
+    """Supplement periodic verification while this explicit output is active."""
+    cancelled = threading.Event()
+    # The worker owns and reaps its child, including during normal interpreter exit.
+    thread = threading.Thread(target=watch_route_events, args=(cancelled, callback), daemon=False)
+    try:
+        thread.start()
+    except RuntimeError:
+        diagnostic("Output event watcher unavailable, using periodic checks")
+    return cancelled
+
+
+def watch_route_events(cancelled, callback):
+    queued = threading.Event()
+
+    def notify():
+        queued.clear()
+        if not cancelled.is_set():
+            callback()
+        return False
+
+    def request_check():
+        if not queued.is_set() and not cancelled.is_set():
+            queued.set()
+            GLib.idle_add(notify)
+
+    if cancelled.is_set():
+        return
+    try:
+        # Reuse the parent-death guard so an abrupt exit cannot orphan pactl.
+        process = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), MPV_CHILD_MODE, str(os.getpid()),
+             "pactl", "subscribe"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except OSError:
+        diagnostic("Output event watcher unavailable, using periodic checks")
+        return
+    try:
+        pending = b""
+        due = None
+        while not cancelled.is_set():
+            wait = 0.2
+            if due is not None:
+                wait = min(wait, due - time.monotonic())
+                if wait <= 0:
+                    due = None
+                    request_check()
+                    continue
+            if not select.select([process.stdout], [], [], wait)[0]:
+                continue
+            chunk = os.read(process.stdout.fileno(), 4096)
+            if not chunk:
+                # Server disconnect. Leave subsequent checks to the periodic watchdog.
+                request_check()
+                break
+            *lines, pending = (pending + chunk).split(b"\n")
+            pending = pending[:4096]
+            if due is None and any(re.fullmatch(
+                    rb"Event '(?:new|change|remove)' on (?:sink|sink-input|server)(?: #\d+)?",
+                    line.strip()) for line in lines):
+                # Do not extend the deadline on every event in a busy graph.
+                due = time.monotonic() + 0.15
+    except (OSError, ValueError, RuntimeError):
+        if not cancelled.is_set():
+            diagnostic("Output event watcher stopped, using periodic checks")
+    finally:
+        process.stdout.close()
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    diagnostic("Output event watcher did not exit after SIGKILL")
 
 
 def build_menu():
@@ -846,9 +1266,14 @@ def build_menu():
 
     menu.append(Gtk.SeparatorMenuItem())
 
-    stations = load_stations()
+    warnings = []
+    stations = load_stations(warnings)
+    for warning in warnings:
+        item = Gtk.MenuItem(label=warning)
+        item.set_sensitive(False)
+        menu.append(item)
 
-    if not stations:
+    if not stations and not warnings:
         item = Gtk.MenuItem(label="No stations configured")
         item.set_sensitive(False)
         menu.append(item)
@@ -869,7 +1294,7 @@ def build_menu():
     output_item = Gtk.MenuItem(label="Output")
     output_menu = Gtk.Menu()
 
-    output_status_item = Gtk.MenuItem(label=output_status)
+    output_status_item = Gtk.MenuItem(label=output_status_label())
     output_status_item.set_sensitive(False)
     output_menu.append(output_status_item)
     default_item = Gtk.CheckMenuItem(label="System default")
@@ -949,7 +1374,7 @@ def start_indicator():
         indicator.set_menu(build_menu())
         return indicator
 
-    except Exception:
+    except (ImportError, ValueError, TypeError, RuntimeError, GLib.Error, AttributeError):
         icon = Gtk.StatusIcon()
         icon.set_from_icon_name("multimedia-player")
         icon.set_tooltip_text("mpv Radio Tray")
@@ -974,6 +1399,9 @@ def start_indicator():
 
 
 def main():
+    global quitting, stopping_player, stopping_socket
+
+    quitting = False
     load_output_preference()
     for signal_number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal_number, quit_app)
@@ -983,9 +1411,24 @@ def main():
     try:
         Gtk.main()
     finally:
+        quitting = True
         stop_player()
+        # A foreign main-loop exit can prevent the normal reaper from running.
+        if stopping_player is not None:
+            try:
+                stopping_player.wait(timeout=STOP_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                signal_player(stopping_player, signal.SIGKILL)
+                try:
+                    stopping_player.wait(timeout=STOP_GRACE_SECONDS)
+                except subprocess.TimeoutExpired:
+                    diagnostic("mpv still running after emergency shutdown")
+            if stopping_player.poll() is not None:
+                remove_ipc_socket(stopping_socket)
+                stopping_player = stopping_socket = None
     return tray
 
 
 if __name__ == "__main__":
+    configure_diagnostics()
     main()

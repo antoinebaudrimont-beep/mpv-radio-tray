@@ -6,7 +6,6 @@ from unittest import mock
 
 from app_loader import load_app
 
-
 ADDRESS = "11:22:33:AA:BB:CC"
 OLD_SINK = "bluez_output.11_22_33_AA_BB_CC.1"
 NEW_SINK = "bluez_output.11_22_33_AA_BB_CC.7"
@@ -80,7 +79,9 @@ class BluetoothOutputTest(unittest.TestCase):
         self.patch(self.app, "run_in_background", side_effect=lambda *job: self.workers.append(job))
         self.patch(self.app.GLib, "idle_add", side_effect=lambda *job: self.callbacks.append(job))
         self.patch(self.app, "remove_ipc_socket")
-        self.patch(self.app.os, "killpg")
+        self.patch(self.app.os, "killpg", side_effect=self.terminate)
+        self.which = self.patch(self.app.shutil, "which", return_value="/usr/bin/mpv")
+        self.watch = self.patch(self.app, "start_route_watch")
         self.popen = self.patch(self.app.subprocess, "Popen", side_effect=self.spawn)
         self.run = self.patch(self.app, "run_command", side_effect=self.command)
         self.ipc = self.patch(self.app, "mpv_command", return_value={"error": "success"})
@@ -96,6 +97,10 @@ class BluetoothOutputTest(unittest.TestCase):
         self.processes.append(process)
         self.commands.append(command)
         return process
+
+    def terminate(self, pid, sig):
+        process = next(p for p in self.processes if p.pid == pid)
+        process.returncode = -sig
 
     def command(self, command, timeout=3):
         if command[:2] == ["bluetoothctl", "info"]:
@@ -274,10 +279,11 @@ class BluetoothOutputTest(unittest.TestCase):
         self.assertEqual(self.app.output_phase, "unavailable")
         self.assertIsNone(self.app.player)
         self.assertEqual(self.app.requested_output, ADDRESS)
-        self.assertGreaterEqual(self.clock.now, self.app.OUTPUT_START_TIMEOUT_SECONDS)
+        self.assertEqual(self.clock.now, 0)  # A confirmed mismatch stops immediately.
 
     def test_another_process_on_target_sink_does_not_verify_mpv(self):
         self.actual_pid = 9999
+        self.patch(self.app, "mpv_property", return_value="pulse")
         self.remember()
         self.app.play_station(*STATION)
         self.prepare()
@@ -291,8 +297,16 @@ class BluetoothOutputTest(unittest.TestCase):
         self.app.play_station(*STATION)
         self.prepare()
         self.verify()
-        self.assertEqual(self.app.output_phase, "unavailable")
+        self.assertEqual(self.app.output_phase, "preparing")
         self.assertIsNone(self.app.player)
+        self.assertIsNotNone(self.processes[0].returncode)
+        self.watch.assert_not_called()
+        self.prepare()
+        self.assertIn("--mute=yes", self.commands[-1])
+        self.verify()
+        self.assertEqual(self.app.output_phase, "retrying")
+        self.assertIsNone(self.app.player)
+        self.watch.assert_not_called()
 
     def test_manual_reselection_of_checked_device_reapplies_route(self):
         self.remember()
@@ -388,7 +402,7 @@ class BluetoothOutputTest(unittest.TestCase):
         generation = self.app.output_generation
         self.app.choose_output(None)
         new = self.app.player
-        self.app.finish_bluetooth_playback(generation, old, False)
+        self.app.finish_verification(generation, old, "wrong")
         self.assertIs(self.app.player, new)
 
     def test_checkmark_is_requested_preference_not_default_or_live_sink(self):
@@ -411,13 +425,18 @@ class BluetoothOutputTest(unittest.TestCase):
         self.run.assert_not_called()
 
     def test_computer_selection_resolves_local_sink_and_never_connects_bluetooth(self):
+        self.sink = "alsa_output.laptop"
         self.app.current_station = STATION
         self.app.select_computer_output()
         self.prepare()
         self.assertIn("--audio-device=pulse/alsa_output.laptop", self.commands[-1])
-        self.assertNotIn("--mute=yes", self.commands[-1])
+        self.assertIn("--mute=yes", self.commands[-1])
+        self.ipc.assert_not_called()
+        self.verify()
+        self.ipc.assert_called_once_with(["set_property", "mute", False], self.app.ipc_path)
+        self.assertEqual(self.app.output_status, "Computer output")
         self.assertEqual(json.loads(self.app.OUTPUT_FILE.read_text()), {"output": "computer"})
-        self.assertEqual([call.args[0] for call in self.run.call_args_list], [["pactl", "get-default-sink"]])
+        self.assertTrue(all(call.args[0][0] == "pactl" for call in self.run.call_args_list))
 
     def test_malformed_preference_fails_closed_until_user_chooses_output(self):
         for text in ('{', '{}', '{"output": "pulse/stale"}', '{"output": []}'):
@@ -464,11 +483,25 @@ class BluetoothOutputTest(unittest.TestCase):
     def test_old_pactl_text_fallback_preserves_sink_indices_and_process_identity(self):
         self.run.side_effect = [None, "42\t" + NEW_SINK + "\tmodule-bluez5-device.c\n",
                                None, 'Sink Input #8\n    Sink: 42\n    Properties:\n        application.process.id = "1234"\n']
-        self.assertTrue(self.app.mpv_stream_uses_sink(1234, NEW_SINK))
+        self.assertEqual(self.app.stream_route(1234, NEW_SINK, ADDRESS), "matched")
 
     def test_missing_sink_index_or_process_metadata_cannot_verify_route(self):
         self.patch(self.app, "pactl_sinks", return_value=[{"name": NEW_SINK}])
-        self.assertFalse(self.app.mpv_stream_uses_sink(1234, NEW_SINK))
+        self.assertEqual(self.app.stream_route(1234, NEW_SINK, ADDRESS), "unknown")
+
+    def test_sink_name_reuse_does_not_override_current_device_identity(self):
+        other = {"api.bluez5.address": "FF:FF:FF:FF:FF:FF"}
+        self.patch(self.app, "pactl_sinks", return_value=[
+            {"name": NEW_SINK, "index": 42, "properties": other},
+            {"name": "alsa_output.pc", "index": 43, "properties": {"node.virtual": True}},
+        ])
+        self.assertEqual(self.app.stream_route(1234, NEW_SINK, ADDRESS), "wrong")
+        self.assertEqual(self.app.stream_route(1234, "alsa_output.pc", "computer"), "wrong")
+        self.assertIsNone(self.app.bluetooth_sink_name(ADDRESS))
+
+    def test_malformed_server_data_is_not_positive_evidence_of_device_loss(self):
+        self.run.side_effect = ['[{"index": 1}]', None]
+        self.assertEqual(self.app.stream_route(1234, NEW_SINK, ADDRESS), "unknown")
 
     def test_bluetooth_worker_exception_becomes_unavailable(self):
         self.patch(self.app, "resolve_bluetooth_output", side_effect=RuntimeError("backend unavailable"))
@@ -504,6 +537,248 @@ class BluetoothOutputTest(unittest.TestCase):
         self.assertIsNone(self.app.player)
         self.assertEqual(self.app.requested_output, ADDRESS)
 
+    def start_routed(self):
+        self.remember()
+        self.app.play_station(*STATION)
+        self.prepare()
+        self.verify()
+        self.assertEqual(self.app.output_phase, "ready")
+        self.ipc.reset_mock()
+        self.run.reset_mock()
+        return self.watch.call_args.args[0]
+
+    def test_wrong_route_wins_even_if_failed_ipc_callback_arrives_first(self):
+        self.start_routed()
+        old = self.app.player
+        path = self.app.ipc_path
+        self.actual_sink_index = 1
+        self.ipc.return_value = None
+        self.clock.now = 30
+        self.app.watchdog_tick()
+        self.workers.reverse()
+        self.verify()  # IPC deadline passed, sound server still being queried.
+        self.assertIs(self.app.player, old)
+        self.verify()
+        self.ipc.assert_any_call(["set_property", "mute", True], path)
+        self.run.assert_any_call(["pactl", "-f", "json", "list", "sinks"], timeout=3)
+        self.assertEqual(self.app.output_phase, "unavailable")
+        self.assertEqual(old.returncode, -self.app.signal.SIGKILL)
+        self.assertIsNone(self.app.player)
+        self.assertIsNone(self.app.pending_watchdog_result)
+        self.watch.return_value.set.assert_called_once()
+        self.app.watchdog_tick()
+        self.assertFalse(self.workers)
+
+    def test_valid_route_releases_deferred_ipc_restart(self):
+        self.start_routed()
+        self.clock.now = 30
+        self.ipc.return_value = None
+        self.app.watchdog_tick()
+        self.workers.reverse()
+        self.verify()
+        self.verify()
+        self.assertEqual(self.app.output_phase, "preparing")
+        self.prepare()
+        self.assertIn("--mute=yes", self.commands[-1])
+
+    def test_failed_server_query_mutes_and_rechecks_before_resuming(self):
+        notify = self.start_routed()
+        process, path = self.app.player, self.app.ipc_path
+        self.run.side_effect = [None, None]  # Failed JSON query and text fallback.
+        notify()
+        self.verify()
+        self.ipc.assert_called_once_with(["set_property", "mute", True], path)
+        self.assertEqual(self.app.output_phase, "verifying")
+        self.run.side_effect = self.command
+        self.verify()
+        self.assertIs(self.app.player, process)
+        self.assertEqual(self.app.output_phase, "ready")
+        self.assertEqual(self.watch.call_count, 2)
+        self.ipc.assert_called_with(["set_property", "mute", False], path)
+
+    def test_unconfirmed_route_and_failed_mute_stop_before_a_new_muted_launch(self):
+        notify = self.start_routed()
+        original = self.app.player
+        self.run.side_effect = [None, None]
+        self.ipc.return_value = None
+        notify()
+        self.verify()
+        self.assertIsNotNone(original.returncode)
+        self.assertIsNone(self.app.player)
+        self.run.side_effect = self.command
+        self.prepare()
+        self.assertIn("--mute=yes", self.commands[-1])
+        self.assertEqual(self.app.output_phase, "verifying")
+
+    def test_failed_queries_have_a_bounded_silent_recheck(self):
+        notify = self.start_routed()
+        self.run.side_effect = lambda *a, **k: None
+        notify()
+        self.verify()
+        self.verify()
+        self.assertEqual(self.clock.now, self.app.ROUTE_RECHECK_SECONDS)
+        self.assertIsNone(self.app.player)
+        self.assertEqual(self.app.output_phase, "unavailable")
+        self.assertEqual(self.ipc.call_count, 1)
+        self.assertEqual(self.ipc.call_args.args[0], ["set_property", "mute", True])
+
+    def test_missing_device_stops_on_event_without_waiting_for_watchdog(self):
+        notify = self.start_routed()
+        self.sink = None
+        notify()
+        self.verify()
+        self.assertEqual(self.clock.now, 0)
+        self.assertIsNone(self.app.player)
+        self.assertEqual(self.app.requested_output, ADDRESS)
+        self.assertEqual(self.app.output_phase, "unavailable")
+        self.assertFalse(self.workers)
+
+    def test_repeated_events_queue_only_one_followup_and_stop_invalidates_it(self):
+        notify = self.start_routed()
+        for _ in range(10):
+            notify()
+        self.assertEqual(len(self.workers), 1)
+        self.verify()
+        self.assertEqual(len(self.workers), 1)
+        self.worker()
+        self.app.stop_current_station()
+        self.callback()
+        notify()
+        self.assertFalse(self.workers)
+        self.assertEqual(self.app.output_status, "Stopped")
+
+    def test_stale_route_loss_cannot_interrupt_a_new_selection(self):
+        notify = self.start_routed()
+        self.actual_sink_index = 5
+        notify()
+        self.worker()
+        self.app.choose_output(None)
+        new = self.app.player
+        self.callback()
+        notify()
+        self.assertIs(self.app.player, new)
+        self.assertIsNone(new.returncode)
+        self.assertFalse(self.workers)
+
+    def test_quit_during_reverification_never_unmutes(self):
+        notify = self.start_routed()
+        self.run.side_effect = [None, None]
+        notify()
+        self.verify()
+        self.app.quit_app()
+        self.worker()
+        self.assertFalse(self.callbacks)
+        self.assertEqual(self.ipc.call_count, 1)
+        self.assertEqual(self.ipc.call_args.args[0], ["set_property", "mute", True])
+
+    def test_exit_during_verification_retries_station_on_resolved_output(self):
+        self.remember()
+        self.app.play_station(*STATION)
+        self.prepare()
+        self.app.player.returncode = 2
+        self.verify()
+        self.assertEqual(self.app.output_phase, "preparing")
+        self.ipc.assert_not_called()
+        self.sink = OLD_SINK
+        self.prepare()
+        self.assertIn("--audio-device=pulse/" + OLD_SINK, self.commands[-1])
+        self.assertIn("--mute=yes", self.commands[-1])
+        self.verify()
+        self.assertEqual(self.app.output_phase, "ready")
+
+    def test_early_failure_of_replacement_does_not_blame_healthy_speaker(self):
+        self.start_routed()
+        self.app.player.returncode = 1
+        self.app.watchdog_tick()
+        self.prepare()
+        self.app.player.returncode = 1
+        self.verify()
+        self.assertEqual(self.app.output_phase, "retrying")
+        self.assertIsNone(self.app.player)
+        self.clock.now = 30
+        self.app.watchdog_tick()
+        self.prepare()
+        self.verify()
+        self.assertEqual(self.app.output_status, "Bluetooth audio routed")
+        self.assertEqual(len(self.commands), 3)
+        self.assertTrue(all("--mute=yes" in command for command in self.commands))
+
+    def test_failed_station_retry_cannot_bypass_a_missing_speaker(self):
+        self.remember()
+        self.app.play_station(*STATION)
+        self.prepare()
+        self.app.player.returncode = 2
+        self.sink = None
+        self.verify()
+        self.prepare()
+        self.assertIsNone(self.app.player)
+        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(self.app.output_phase, "unavailable")
+        self.assertEqual(self.app.requested_output, ADDRESS)
+
+    def test_no_stream_before_deadline_retries_without_unmuting(self):
+        self.remember()
+        self.app.play_station(*STATION)
+        self.prepare()
+        self.patch(self.app, "pactl_sink_inputs", return_value=[])
+        self.verify()
+        self.assertEqual(self.clock.now, self.app.FIRST_PROGRESS_SECONDS)
+        self.assertEqual(self.app.output_phase, "preparing")
+        self.assertFalse(any(c.args[0][0] == "set_property" for c in self.ipc.call_args_list))
+
+    def test_computer_never_starts_on_a_network_only_default(self):
+        self.app.current_station = STATION
+        self.sink = "raop_sink.synthetic"
+        self.patch(self.app, "default_sink_name", return_value=self.sink)
+        self.app.select_computer_output()
+        self.prepare()
+        self.assertEqual(self.app.output_phase, "unavailable")
+        self.popen.assert_not_called()
+
+    def test_computer_also_stops_on_live_route_loss(self):
+        self.sink = "alsa_output.usb"
+        self.app.current_station = STATION
+        self.app.select_computer_output()
+        self.prepare()
+        self.verify()
+        self.actual_sink_index = 1
+        self.watch.call_args.args[0]()
+        self.verify()
+        self.assertIsNone(self.app.player)
+        self.assertEqual(self.app.requested_output, "computer")
+        self.assertEqual(self.app.output_phase, "unavailable")
+
+    def test_system_default_error_and_stop_then_play_status(self):
+        self.popen.side_effect = OSError("permission denied")
+        self.app.play_station(*STATION)
+        self.assertEqual(self.app.output_phase, "unavailable")
+        self.assertIsNone(self.app.player)
+        self.app.watchdog_tick()
+        self.assertEqual(self.popen.call_count, 1)
+        self.popen.side_effect = self.spawn
+        self.app.stop_current_station()
+        self.app.play_station(*STATION)
+        self.assertEqual(self.app.output_status, "System default")
+        self.assertIsNotNone(self.app.player)
+
+    def test_missing_executable_never_spawns_or_loops(self):
+        self.which.return_value = None
+        self.app.play_station(*STATION)
+        self.app.watchdog_tick()
+        self.popen.assert_not_called()
+        self.assertEqual(self.app.output_phase, "unavailable")
+
+    def test_exec_failure_on_explicit_output_waits_for_manual_retry(self):
+        self.remember()
+        self.app.play_station(*STATION)
+        self.prepare()
+        self.app.player.returncode = 126
+        self.verify()
+        self.app.watchdog_tick()
+        self.assertFalse(self.workers)
+        self.assertIn("mpv", self.app.output_status)
+        self.assertEqual(self.app.output_phase, "unavailable")
+
     def test_stream_eof_still_restarts_instead_of_being_mistaken_for_route_loss(self):
         self.remember()
         self.app.play_station(*STATION)
@@ -514,8 +789,8 @@ class BluetoothOutputTest(unittest.TestCase):
             "ipc_ok": True, "paused_for_cache": False, "eof_reached": True, "time_pos": 5,
         })
         self.app.watchdog_tick()
-        self.worker()
-        self.callback()
+        self.verify()  # Independent route worker
+        self.verify()  # IPC watchdog
         self.assertEqual(self.app.output_phase, "preparing")
         self.prepare()
         self.assertEqual(len(self.commands), 2)
@@ -523,6 +798,29 @@ class BluetoothOutputTest(unittest.TestCase):
 
 
 class CommandDeadlineTest(unittest.TestCase):
+    def test_ipc_carries_playback_events_but_still_waits_for_matching_reply(self):
+        app = load_app("radio_ipc_events_test")
+        sock = mock.MagicMock()
+        sock.__enter__.return_value = sock
+        sock.recv.return_value = (b'{"event":"playback-restart"}\n'
+                                  b'{"event":"end-file","reason":"eof"}\n'
+                                  b'{"request_id":999,"error":"success","data":true}\n'
+                                  b'{"request_id":1000,"error":"success","data":false}\n')
+        with (mock.patch.object(app.time, "monotonic", return_value=1),
+              mock.patch.object(app.socket, "socket", return_value=sock)):
+            status = app.read_watchdog_status("/tmp/unused.sock", False)
+        self.assertTrue(status["playback_started"])
+        self.assertTrue(status["eof_reached"])
+        self.assertFalse(status["paused_for_cache"])
+
+    def test_helper_exec_error_is_distinguishable_from_stream_error(self):
+        app = load_app("radio_exec_test")
+        with (mock.patch.object(app, "set_parent_death_signal"),
+              mock.patch.object(app.os, "execvp", side_effect=FileNotFoundError),
+              self.assertRaises(SystemExit) as result):
+            app.run_mpv_child_launcher(["1000", "mpv"])
+        self.assertEqual(result.exception.code, 126)
+
     def test_ipc_events_without_a_response_do_not_extend_deadline_forever(self):
         app = load_app("radio_ipc_deadline_test")
         clock = Clock()
@@ -540,9 +838,9 @@ class CommandDeadlineTest(unittest.TestCase):
     def test_missing_command_and_command_timeout_fail_without_raising(self):
         app = load_app("radio_subprocess_test")
         for error in (FileNotFoundError(), app.subprocess.TimeoutExpired("bluetoothctl", 3)):
-            with self.subTest(error=type(error).__name__):
-                with mock.patch.object(app.subprocess, "run", side_effect=error):
-                    self.assertIsNone(app.run_command(["bluetoothctl", "info", ADDRESS]))
+            with (self.subTest(error=type(error).__name__),
+                  mock.patch.object(app.subprocess, "run", side_effect=error)):
+                self.assertIsNone(app.run_command(["bluetoothctl", "info", ADDRESS]))
 
 
 if __name__ == "__main__":
